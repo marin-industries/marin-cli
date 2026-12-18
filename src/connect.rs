@@ -2,11 +2,15 @@
 //! (`claude-code`, `opencode`, `aider`, `mcp`, `env`).
 
 use crate::auth::{DEFAULT_API_URL, DEFAULT_DASHBOARD_URL};
+use crate::chat::{fetch_live_models, pick_default_chat_model};
 use crate::client::MarinClient;
 use crate::output::Output;
 use anyhow::Result;
 use clap::{Args, ValueEnum};
+use reqwest::Method;
 use serde_json::json;
+
+const FALLBACK_MODEL: &str = "deepseek-v4.1-flash-1214";
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectTool {
@@ -23,15 +27,46 @@ pub struct ConnectArgs {
     /// Target tool or environment format
     #[arg(value_enum)]
     pub tool: ConnectTool,
-    /// Model ID to wire as default (e.g. qwen4-35b-a3b)
-    #[arg(short, long, default_value = "qwen4-35b-a3b")]
-    pub model: String,
+    /// Model ID to wire as default (auto-detected from live catalog if omitted)
+    #[arg(short, long)]
+    pub model: Option<String>,
     /// Print commands/config without launching or modifying files
     #[arg(long)]
     pub print_only: bool,
 }
 
-pub fn run(args: ConnectArgs, client: &MarinClient, out: &Output) -> Result<()> {
+async fn resolve_connect_model(explicit: Option<String>, client: &MarinClient) -> String {
+    if let Some(m) = explicit.filter(|s| !s.trim().is_empty()) {
+        return m;
+    }
+    if let Ok(m) = std::env::var("MARIN_MODEL")
+        && !m.trim().is_empty()
+    {
+        return m;
+    }
+    if client.has_api_key()
+        && let Ok(models) = fetch_live_models(client).await
+        && let Some(picked) = pick_default_chat_model(&models)
+    {
+        return picked;
+    }
+    if client.has_oauth()
+        && let Ok(v) = client.dashboard(Method::GET, "/api/v1/models", None).await
+    {
+        let ids: Vec<String> = v["hosted"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect();
+        if let Some(picked) = pick_default_chat_model(&ids) {
+            return picked;
+        }
+    }
+    FALLBACK_MODEL.to_string()
+}
+
+pub async fn run(args: ConnectArgs, client: &MarinClient, out: &Output) -> Result<()> {
     let api_base = if client.api_url.is_empty() {
         DEFAULT_API_URL
     } else {
@@ -47,7 +82,7 @@ pub fn run(args: ConnectArgs, client: &MarinClient, out: &Output) -> Result<()> 
     } else {
         "$MARIN_API_KEY"
     };
-    let model = &args.model;
+    let model = resolve_connect_model(args.model, client).await;
 
     match args.tool {
         ConnectTool::ClaudeCode => {
@@ -70,10 +105,10 @@ pub fn run(args: ConnectArgs, client: &MarinClient, out: &Output) -> Result<()> 
                 let status = std::process::Command::new("claude")
                     .env("ANTHROPIC_BASE_URL", api_base)
                     .env("ANTHROPIC_AUTH_TOKEN", key_expr)
-                    .env("ANTHROPIC_MODEL", model)
-                    .env("ANTHROPIC_DEFAULT_OPUS_MODEL", model)
-                    .env("ANTHROPIC_DEFAULT_SONNET_MODEL", model)
-                    .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", model)
+                    .env("ANTHROPIC_MODEL", &model)
+                    .env("ANTHROPIC_DEFAULT_OPUS_MODEL", &model)
+                    .env("ANTHROPIC_DEFAULT_SONNET_MODEL", &model)
+                    .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", &model)
                     .env("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1")
                     .status();
                 if let Ok(st) = status {
@@ -107,7 +142,7 @@ export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1"#
                             "apiKey": "{env:MARIN_API_KEY}",
                         },
                         "models": {
-                            model: { "name": model }
+                            model.clone(): { "name": model }
                         }
                     }
                 }

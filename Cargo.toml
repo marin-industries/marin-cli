@@ -1,6 +1,6 @@
 [package]
 name = "marin-cli"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Official command-line interface for Marin — ZDR inference, private models, training, KVM sandboxes, and dedicated GPUs"
 license = "MIT"

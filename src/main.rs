@@ -204,7 +204,7 @@ async fn dispatch(cli: Cli, out: &Output) -> anyhow::Result<()> {
                 Command::Status => account::run_status(&client, out).await,
                 Command::Chat(args) => chat::run(args, &client, out).await,
                 Command::Deploy(args) => model::run_deploy(args, &client, out).await,
-                Command::Connect(args) => connect::run(args, &client, out),
+                Command::Connect(args) => connect::run(args, &client, out).await,
                 Command::Model { cmd } => model::run(cmd, &client, out).await,
                 Command::Train { cmd } => train::run_train(cmd, &client, out).await,
                 Command::Dataset { cmd } => dataset::run(cmd, &client, out).await,
