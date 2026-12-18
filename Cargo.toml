@@ -1,0 +1,37 @@
+[package]
+name = "marin-cli"
+version = "0.2.0"
+edition = "2024"
+description = "Official command-line interface for Marin — ZDR inference, private models, training, KVM sandboxes, and dedicated GPUs"
+license = "MIT"
+repository = "https://github.com/marin-industries/marin-cli"
+homepage = "https://marin.io"
+documentation = "https://docs.marin.io/cli/"
+readme = "README.md"
+keywords = ["marin", "ai", "inference", "training", "gpu"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "marin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+basic-toml = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
