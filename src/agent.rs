@@ -127,6 +127,41 @@ pub enum AgentCmd {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// List, add, or toggle durable tasks for an agent
+    #[command(alias = "task")]
+    Tasks {
+        /// Agent ID or name
+        agent: String,
+        /// Add a new durable task with this title
+        #[arg(long)]
+        add: Option<String>,
+        /// Toggle completion status for a task ID
+        #[arg(long)]
+        done: Option<String>,
+    },
+    /// Inspect, save, or remove long-term memories for an agent
+    #[command(alias = "memories", alias = "mem")]
+    Memory {
+        /// Agent ID or name
+        agent: String,
+        /// Save a new memory note for this agent
+        #[arg(long)]
+        remember: Option<String>,
+        /// Remove a memory by ID
+        #[arg(long)]
+        forget: Option<String>,
+    },
+    /// Show recent multi-turn runs for an agent
+    #[command(alias = "run")]
+    Runs {
+        /// Agent ID or name
+        agent: String,
+    },
+    /// Provision or inspect the linked Marin Sandbox for an agent
+    Sandbox {
+        /// Agent ID or name
+        agent: String,
+    },
     /// Open the interactive Marin Agent Dashboard TUI
     Dash {
         /// Render a single snapshot frame and exit (useful for scripts or snapshots)
@@ -247,6 +282,12 @@ pub enum ConnectorCmd {
     Rm {
         /// Connector provider (only `ando` is supported in v1)
         provider: String,
+    },
+    /// Show or rotate the organization's inbound Ando webhook URL
+    Inbound {
+        /// Generate a new inbound webhook URL, invalidating the previous token
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -458,6 +499,9 @@ pub async fn run_agent(cmd: AgentCmd, client: &MarinClient, out: &Output) -> Res
             }
             if let Some(sbx) = a["sandbox_label"].as_str().filter(|s| !s.is_empty()) {
                 println!("  sandbox    {sbx}");
+            }
+            if let Some(sbx_id) = a["kite_sandbox_id"].as_str().filter(|s| !s.is_empty()) {
+                println!("  sandbox id {sbx_id}");
             }
             if let Some(branch) = a["branch"].as_str().filter(|s| !s.is_empty()) {
                 println!("  branch     {branch}");
@@ -695,7 +739,7 @@ pub async fn run_agent(cmd: AgentCmd, client: &MarinClient, out: &Output) -> Res
             }
         }
         AgentCmd::Reject { id, reason } => {
-            let clean_id = id.trim().trim_start_matches('#');
+            let clean_id = clean_resource_id(&id);
             let v = client
                 .dashboard(
                     Method::POST,
@@ -714,6 +758,324 @@ pub async fn run_agent(cmd: AgentCmd, client: &MarinClient, out: &Output) -> Res
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Rejected #{clean_id} — draft kept unsent"));
             out.ok(&msg);
+        }
+        AgentCmd::Tasks { agent, add, done } => {
+            if add.is_some() && done.is_some() {
+                return Err(CliFailure::validation(
+                    "Pass either `--add <title>` or `--done <task_id>`, not both.",
+                )
+                .into());
+            }
+            if let Some(title) = add {
+                let title = title.trim();
+                if title.is_empty() {
+                    return Err(CliFailure::validation("Provide a non-empty task title.").into());
+                }
+                let v = client
+                    .dashboard(
+                        Method::POST,
+                        &format!("/api/v1/agents/{}/tasks", enc(&agent)),
+                        Some(json!({ "title": title })),
+                    )
+                    .await?;
+                if out.emit_json(&v)? {
+                    return Ok(());
+                }
+                let task = &v["task"];
+                let tid = task["id"].as_str().unwrap_or("");
+                if out.emit_quiet(tid) {
+                    return Ok(());
+                }
+                let saved_title = task["title"].as_str().unwrap_or(title);
+                out.ok(&format!(
+                    "Added task {} ({})",
+                    color_cyan(saved_title, out.color),
+                    out.dim(tid)
+                ));
+            } else if let Some(task_id) = done {
+                let clean_tid = clean_resource_id(&task_id);
+                if clean_tid.is_empty() {
+                    return Err(CliFailure::validation("Provide a non-empty task ID.").into());
+                }
+                let v = client
+                    .dashboard(
+                        Method::POST,
+                        &format!(
+                            "/api/v1/agents/{}/tasks/{}/toggle",
+                            enc(&agent),
+                            enc(clean_tid)
+                        ),
+                        None,
+                    )
+                    .await?;
+                if out.emit_json(&v)? {
+                    return Ok(());
+                }
+                let task = &v["task"];
+                let tid = task["id"].as_str().unwrap_or(clean_tid);
+                if out.emit_quiet(tid) {
+                    return Ok(());
+                }
+                let status = task["status"].as_str().unwrap_or("done");
+                let title = task["title"].as_str().unwrap_or(tid);
+                if status == "done" {
+                    out.ok(&format!(
+                        "Marked task #{tid} done ({})",
+                        color_cyan(title, out.color)
+                    ));
+                } else {
+                    out.ok(&format!(
+                        "Updated task #{tid} to {} ({})",
+                        agent_status_badge(status, out.color),
+                        color_cyan(title, out.color)
+                    ));
+                }
+            } else {
+                let v = client
+                    .dashboard(
+                        Method::GET,
+                        &format!("/api/v1/agents/{}/tasks", enc(&agent)),
+                        None,
+                    )
+                    .await?;
+                if out.emit_json(&v)? {
+                    return Ok(());
+                }
+                let items = v["data"].as_array().cloned().unwrap_or_default();
+                if out.quiet {
+                    for t in &items {
+                        if let Some(id) = t["id"].as_str() {
+                            println!("{id}");
+                        }
+                    }
+                    return Ok(());
+                }
+                let agent_name = v["agent_name"].as_str().unwrap_or(&agent);
+                if items.is_empty() {
+                    println!(
+                        "No tasks queued for {agent_name} yet. Run `marin agent tasks {agent} --add \"...\"` to add one."
+                    );
+                    return Ok(());
+                }
+                let rows: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|t| {
+                        vec![
+                            t["id"].as_str().unwrap_or("?").to_string(),
+                            agent_status_badge(t["status"].as_str().unwrap_or("todo"), out.color),
+                            t["priority"].as_str().unwrap_or("normal").to_string(),
+                            truncate_str(t["title"].as_str().unwrap_or("-"), 64),
+                            t["assigned_by"].as_str().unwrap_or("—").to_string(),
+                        ]
+                    })
+                    .collect();
+                out.table(&["ID", "STATUS", "PRIORITY", "TITLE", "ASSIGNED BY"], &rows);
+            }
+        }
+        AgentCmd::Memory {
+            agent,
+            remember,
+            forget,
+        } => {
+            if remember.is_some() && forget.is_some() {
+                return Err(CliFailure::validation(
+                    "Pass either `--remember <note>` or `--forget <mem_id>`, not both.",
+                )
+                .into());
+            }
+            if let Some(note) = remember {
+                let note = note.trim();
+                if note.is_empty() {
+                    return Err(CliFailure::validation("Provide a non-empty memory note.").into());
+                }
+                let v = client
+                    .dashboard(
+                        Method::POST,
+                        &format!("/api/v1/agents/{}/memories", enc(&agent)),
+                        Some(json!({ "content": note })),
+                    )
+                    .await?;
+                if out.emit_json(&v)? {
+                    return Ok(());
+                }
+                let mem = &v["memory"];
+                let mid = mem["id"].as_str().unwrap_or("");
+                if out.emit_quiet(mid) {
+                    return Ok(());
+                }
+                let content = mem["content"].as_str().unwrap_or(note);
+                out.ok(&format!(
+                    "Saved memory {} for {}",
+                    out.dim(mid),
+                    color_cyan(&agent, out.color)
+                ));
+                println!("  {}", truncate_str(content, 96));
+            } else if let Some(mem_id) = forget {
+                let clean_mid = clean_resource_id(&mem_id);
+                if clean_mid.is_empty() {
+                    return Err(CliFailure::validation("Provide a non-empty memory ID.").into());
+                }
+                let v = client
+                    .dashboard(
+                        Method::DELETE,
+                        &format!("/api/v1/agents/{}/memories/{}", enc(&agent), enc(clean_mid)),
+                        None,
+                    )
+                    .await?;
+                if out.emit_json(&v)? {
+                    return Ok(());
+                }
+                let deleted_id = v["id"].as_str().unwrap_or(clean_mid);
+                if out.emit_quiet(deleted_id) {
+                    return Ok(());
+                }
+                out.ok(&format!("Removed memory #{deleted_id}"));
+            } else {
+                let v = client
+                    .dashboard(
+                        Method::GET,
+                        &format!("/api/v1/agents/{}/memories", enc(&agent)),
+                        None,
+                    )
+                    .await?;
+                if out.emit_json(&v)? {
+                    return Ok(());
+                }
+                let items = v["data"].as_array().cloned().unwrap_or_default();
+                if out.quiet {
+                    for m in &items {
+                        if let Some(id) = m["id"].as_str() {
+                            println!("{id}");
+                        }
+                    }
+                    return Ok(());
+                }
+                let agent_name = v["agent_name"].as_str().unwrap_or(&agent);
+                if items.is_empty() {
+                    println!(
+                        "No memories stored for {agent_name} yet. Run `marin agent memory {agent} --remember \"...\"` to save one."
+                    );
+                    return Ok(());
+                }
+                let rows: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|m| {
+                        vec![
+                            m["id"].as_str().unwrap_or("?").to_string(),
+                            m["kind"].as_str().unwrap_or("fact").to_string(),
+                            m["source"].as_str().unwrap_or("agent").to_string(),
+                            truncate_str(m["subject"].as_str().unwrap_or("—"), 24),
+                            truncate_str(m["content"].as_str().unwrap_or(""), 64),
+                        ]
+                    })
+                    .collect();
+                out.table(&["ID", "KIND", "SOURCE", "SUBJECT", "CONTENT"], &rows);
+            }
+        }
+        AgentCmd::Runs { agent } => {
+            let v = client
+                .dashboard(
+                    Method::GET,
+                    &format!("/api/v1/agents/{}/runs", enc(&agent)),
+                    None,
+                )
+                .await?;
+            if out.emit_json(&v)? {
+                return Ok(());
+            }
+            let items = v["data"].as_array().cloned().unwrap_or_default();
+            if out.quiet {
+                for r in &items {
+                    if let Some(id) = r["id"].as_str() {
+                        println!("{id}");
+                    }
+                }
+                return Ok(());
+            }
+            let agent_name = v["agent_name"].as_str().unwrap_or(&agent);
+            if items.is_empty() {
+                println!(
+                    "No runs recorded for {agent_name} yet. Run `marin agent step {agent}` to start one."
+                );
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|r| {
+                    let raw_status = r["status"].as_str().unwrap_or("?");
+                    let status_label = format_run_status(raw_status);
+                    let turns = format_run_turns(
+                        r["turn_count"].as_i64().unwrap_or(0),
+                        r["max_turns"].as_i64().unwrap_or(0),
+                    );
+                    let summary = format_run_summary(r);
+                    vec![
+                        r["id"].as_str().unwrap_or("?").to_string(),
+                        short_time(r["started_at"].as_str().unwrap_or("")),
+                        r["trigger"].as_str().unwrap_or("manual").to_string(),
+                        agent_status_badge(status_label, out.color),
+                        turns,
+                        truncate_str(&summary, 64),
+                    ]
+                })
+                .collect();
+            out.table(
+                &["ID", "STARTED", "TRIGGER", "STATUS", "TURNS", "SUMMARY"],
+                &rows,
+            );
+        }
+        AgentCmd::Sandbox { agent } => {
+            let v = client
+                .dashboard(
+                    Method::POST,
+                    &format!("/api/v1/agents/{}/sandbox", enc(&agent)),
+                    None,
+                )
+                .await?;
+            if out.emit_json(&v)? {
+                return Ok(());
+            }
+            let sbx_id = v["sandbox_id"].as_str().filter(|s| !s.is_empty());
+            let sbx_label = v["sandbox_label"].as_str().filter(|s| !s.is_empty());
+            let agent_id = v["agent_id"].as_str().unwrap_or(&agent);
+            if out.emit_quiet(sbx_id.or(sbx_label).unwrap_or(agent_id)) {
+                return Ok(());
+            }
+            let agent_name = v["agent_name"].as_str().unwrap_or(&agent);
+            let provisioned = v["provisioned"].as_bool().unwrap_or(false);
+            let message = v["message"].as_str().filter(|s| !s.is_empty());
+            if provisioned {
+                out.ok(&format!(
+                    "Provisioned Marin Sandbox for {}",
+                    color_cyan(agent_name, out.color)
+                ));
+            } else if sbx_id.is_some() {
+                out.ok(&format!(
+                    "Marin Sandbox ready for {}",
+                    color_cyan(agent_name, out.color)
+                ));
+            } else if let Some(msg) = message {
+                out.ok(msg);
+            } else {
+                out.ok(&format!(
+                    "Checked Marin Sandbox for {}",
+                    color_cyan(agent_name, out.color)
+                ));
+            }
+            if let Some(id) = sbx_id {
+                println!("  sandbox id  {id}");
+            }
+            if let Some(label) = sbx_label {
+                println!("  label       {label}");
+            }
+            if let Some(url) = v["sandbox_url"].as_str().filter(|s| !s.is_empty()) {
+                println!("  url         {}", color_cyan(url, out.color));
+            }
+            if (provisioned || sbx_id.is_some())
+                && let Some(msg) = message
+            {
+                println!("  note        {msg}");
+            }
         }
         AgentCmd::Dash {
             once,
@@ -1108,6 +1470,57 @@ pub async fn run_connector(cmd: ConnectorCmd, client: &MarinClient, out: &Output
             }
             out.ok("Disconnected ando and cleared saved credentials.");
         }
+        ConnectorCmd::Inbound { rotate } => {
+            let (method, path) = if rotate {
+                (Method::POST, "/api/v1/connectors/ando/inbound/rotate")
+            } else {
+                (Method::GET, "/api/v1/connectors/ando/inbound")
+            };
+            let v = client.dashboard(method, path, None).await?;
+            if out.emit_json(&v)? {
+                return Ok(());
+            }
+            let inbound_url = v["inbound_url"].as_str().unwrap_or("");
+            if out.emit_quiet(inbound_url) {
+                return Ok(());
+            }
+            if rotate || v["rotated"].as_bool().unwrap_or(false) {
+                out.ok("Rotated Ando inbound webhook URL");
+            } else {
+                out.heading("ANDO INBOUND WEBHOOK");
+            }
+            println!("  url        {}", color_cyan(inbound_url, out.color));
+            if let Some(ws) = v["workspace_label"].as_str().filter(|s| !s.is_empty()) {
+                println!("  workspace  {ws}");
+            }
+            let enabled = v["inbound_enabled"].as_bool().unwrap_or(true);
+            let has_secret = v["has_signing_secret"].as_bool().unwrap_or(false);
+            let connected = v["connected"].as_bool().unwrap_or(false);
+            println!(
+                "  enabled    {}",
+                if enabled {
+                    color_green("yes", out.color)
+                } else {
+                    color_dim("no", out.color)
+                }
+            );
+            println!(
+                "  signing    {}",
+                if has_secret {
+                    "HMAC-SHA256 secret configured"
+                } else {
+                    "not set (optional)"
+                }
+            );
+            println!(
+                "  connected  {}",
+                if connected {
+                    color_green("yes", out.color)
+                } else {
+                    color_dim("no", out.color)
+                }
+            );
+        }
     }
     Ok(())
 }
@@ -1205,6 +1618,47 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
+fn clean_resource_id(raw: &str) -> &str {
+    raw.trim().trim_start_matches('#')
+}
+
+fn format_run_status(status: &str) -> &str {
+    match status {
+        "suspended_for_approval" => "suspended",
+        other => other,
+    }
+}
+
+fn format_run_turns(turn_count: i64, max_turns: i64) -> String {
+    if max_turns > 0 {
+        format!("{turn_count}/{max_turns}")
+    } else {
+        turn_count.to_string()
+    }
+}
+
+fn format_run_summary(run: &Value) -> String {
+    if let Some(summary) = run["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+        return summary.to_string();
+    }
+    if let Some(err) = run["error"].as_str().filter(|s| !s.trim().is_empty()) {
+        return format!("error: {err}");
+    }
+    if let Some(tool) = run["pending_tool_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(ap_id) = run["pending_approval_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return format!("waiting for approval #{ap_id} ({tool})");
+        }
+        return format!("waiting for approval ({tool})");
+    }
+    "—".to_string()
+}
+
 fn short_time(ts: &str) -> String {
     if let Some(t_idx) = ts.find('T') {
         let rest = &ts[t_idx + 1..];
@@ -1273,9 +1727,11 @@ fn agent_status_badge(status: &str, color: bool) -> String {
     }
     match status {
         "running" | "connected" | "done" | "completed" => color_green(status, true),
-        "coordinating" | "coord" => color_cyan(status, true),
-        "waiting" | "blocked" | "pending" => color_amber(status, true),
-        "paused" | "disconnected" => color_dim(status, true),
+        "coordinating" | "coord" | "in_progress" => color_cyan(status, true),
+        "waiting" | "blocked" | "pending" | "suspended" | "suspended_for_approval" => {
+            color_amber(status, true)
+        }
+        "paused" | "disconnected" | "todo" | "cancelled" => color_dim(status, true),
         "error" | "failed" | "rejected" => color_red(status, true),
         _ => status.to_string(),
     }
@@ -2923,5 +3379,181 @@ mod tests {
 
         state.move_selection(1);
         assert!(state.selected_agent().is_some());
+    }
+
+    #[test]
+    fn autonomous_v2_subcommands_parse_and_helpers_format() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: TestRoot,
+        }
+
+        #[derive(Subcommand)]
+        enum TestRoot {
+            Agent {
+                #[command(subcommand)]
+                cmd: AgentCmd,
+            },
+            Connector {
+                #[command(subcommand)]
+                cmd: ConnectorCmd,
+            },
+        }
+
+        let parsed = TestCli::try_parse_from(["marin", "agent", "tasks", "pip"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Tasks {
+                    ref agent,
+                    add: None,
+                    done: None
+                }
+            } if agent == "pip"
+        ));
+
+        let parsed = TestCli::try_parse_from([
+            "marin",
+            "agent",
+            "tasks",
+            "pip",
+            "--add",
+            "Follow up with Acme",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Tasks {
+                    ref agent,
+                    add: Some(ref title),
+                    done: None
+                }
+            } if agent == "pip" && title == "Follow up with Acme"
+        ));
+
+        let parsed =
+            TestCli::try_parse_from(["marin", "agent", "tasks", "pip", "--done", "#tsk_1"])
+                .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Tasks {
+                    ref agent,
+                    add: None,
+                    done: Some(ref tid)
+                }
+            } if agent == "pip" && tid == "#tsk_1"
+        ));
+
+        let parsed = TestCli::try_parse_from(["marin", "agent", "memory", "pip"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Memory {
+                    ref agent,
+                    remember: None,
+                    forget: None
+                }
+            } if agent == "pip"
+        ));
+
+        let parsed = TestCli::try_parse_from([
+            "marin",
+            "agent",
+            "memory",
+            "pip",
+            "--remember",
+            "Prefer concise bullets",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Memory {
+                    ref agent,
+                    remember: Some(ref note),
+                    forget: None
+                }
+            } if agent == "pip" && note == "Prefer concise bullets"
+        ));
+
+        let parsed =
+            TestCli::try_parse_from(["marin", "agent", "memory", "pip", "--forget", "mem_42"])
+                .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Memory {
+                    ref agent,
+                    remember: None,
+                    forget: Some(ref mid)
+                }
+            } if agent == "pip" && mid == "mem_42"
+        ));
+
+        let parsed = TestCli::try_parse_from(["marin", "agent", "runs", "bolt"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Runs { ref agent }
+            } if agent == "bolt"
+        ));
+
+        let parsed = TestCli::try_parse_from(["marin", "agent", "sandbox", "bolt"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Agent {
+                cmd: AgentCmd::Sandbox { ref agent }
+            } if agent == "bolt"
+        ));
+
+        let parsed = TestCli::try_parse_from(["marin", "connector", "inbound"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Connector {
+                cmd: ConnectorCmd::Inbound { rotate: false }
+            }
+        ));
+
+        let parsed =
+            TestCli::try_parse_from(["marin", "connector", "inbound", "--rotate"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            TestRoot::Connector {
+                cmd: ConnectorCmd::Inbound { rotate: true }
+            }
+        ));
+
+        assert_eq!(clean_resource_id(" #tsk_01 "), "tsk_01");
+        assert_eq!(format_run_status("suspended_for_approval"), "suspended");
+        assert_eq!(format_run_status("completed"), "completed");
+        assert_eq!(format_run_turns(3, 6), "3/6");
+        assert_eq!(format_run_turns(2, 0), "2");
+        assert_eq!(
+            format_run_summary(&json!({
+                "summary": "Posted daily standup",
+                "pending_tool_name": "ando_post_message"
+            })),
+            "Posted daily standup"
+        );
+        assert_eq!(
+            format_run_summary(&json!({
+                "summary": null,
+                "pending_tool_name": "ando_post_message",
+                "pending_approval_id": "apr_9"
+            })),
+            "waiting for approval #apr_9 (ando_post_message)"
+        );
+        assert_eq!(
+            format_run_summary(&json!({
+                "summary": "",
+                "error": "upstream timeout"
+            })),
+            "error: upstream timeout"
+        );
     }
 }
