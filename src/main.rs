@@ -4,6 +4,7 @@
 //! GPU rentals, and offline AMD ROCm migration tooling.
 
 mod account;
+mod agent;
 mod auth;
 mod chat;
 mod client;
@@ -157,6 +158,23 @@ enum Command {
     Offers,
     #[command(hide = true)]
     Storage,
+
+    // --- Internal Marin Agents v1 (hidden from public --help) ---
+    #[command(hide = true, alias = "agents")]
+    Agent {
+        #[command(subcommand)]
+        cmd: agent::AgentCmd,
+    },
+    #[command(hide = true, alias = "swarms")]
+    Swarm {
+        #[command(subcommand)]
+        cmd: agent::SwarmCmd,
+    },
+    #[command(hide = true, alias = "connectors")]
+    Connector {
+        #[command(subcommand)]
+        cmd: agent::ConnectorCmd,
+    },
 }
 
 #[tokio::main]
@@ -217,6 +235,9 @@ async fn dispatch(cli: Cli, out: &Output) -> anyhow::Result<()> {
                 Command::Checkpoints { cmd } => train::run_checkpoints(cmd, &client, out).await,
                 Command::Offers => train::run_offers(&client, out).await,
                 Command::Storage => train::run_storage(&client, out).await,
+                Command::Agent { cmd } => agent::run_agent(cmd, &client, out).await,
+                Command::Swarm { cmd } => agent::run_swarm(cmd, &client, out).await,
+                Command::Connector { cmd } => agent::run_connector(cmd, &client, out).await,
                 Command::Login { .. } | Command::Logout { .. } | Command::Rocm { .. } => {
                     unreachable!()
                 }
@@ -322,13 +343,7 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from([
-                "marin",
-                "datasets",
-                "push",
-                "my-data",
-                "./jsonl",
-                "--create",
-                "--seal"
+                "marin", "datasets", "push", "my-data", "./jsonl", "--create", "--seal"
             ])
             .is_ok()
         );
@@ -337,5 +352,102 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["marin", "offers"]).is_ok());
         assert!(Cli::try_parse_from(["marin", "storage"]).is_ok());
+    }
+
+    #[test]
+    fn internal_agent_swarm_and_connector_commands_parse() {
+        assert!(Cli::try_parse_from(["marin", "agent", "templates", "--view", "simple"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "marin",
+                "agent",
+                "create",
+                "pip",
+                "--template",
+                "sdr",
+                "--connect",
+                "ando",
+                "--cap",
+                "15/day"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["marin", "agent", "ls", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "agent", "show", "ag_1"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["marin", "agent", "tell", "pip", "check", "today's", "leads"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["marin", "agent", "step", "pip", "--prompt", "sync"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "agent", "pause", "pip"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "agent", "resume", "pip"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "agent", "rm", "pip"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "agent", "inbox"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["marin", "agent", "approve", "apr_05", "--choice", "1"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["marin", "agent", "reject", "apr_05", "--reason", "hold"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["marin", "agent", "dash", "--once", "--table"]).is_ok());
+
+        assert!(
+            Cli::try_parse_from([
+                "marin",
+                "swarm",
+                "launch",
+                "checkout-refactor",
+                "--template",
+                "eng-crew",
+                "--sandboxes",
+                "5"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["marin", "swarm", "ls"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "swarm", "status", "swm_1"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["marin", "swarm", "tell", "swm_1", "@bolt", "status?"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["marin", "swarm", "pause", "swm_1"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "swarm", "resume", "swm_1"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "swarm", "rm", "swm_1"]).is_ok());
+
+        assert!(Cli::try_parse_from(["marin", "connector", "ls"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "marin",
+                "connector",
+                "add",
+                "ando",
+                "--webhook",
+                "https://ando.so/hooks/test",
+                "--workspace",
+                "Marin",
+                "--ask-before",
+                "post,dm"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["marin", "connector", "test", "ando"]).is_ok());
+        assert!(Cli::try_parse_from(["marin", "connector", "rm", "ando"]).is_ok());
+    }
+
+    #[test]
+    fn internal_agent_commands_are_hidden_from_public_help() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let short_help = cmd.render_help().to_string();
+        let long_help = cmd.render_long_help().to_string();
+        for hidden in ["\n  agent", "\n  swarm", "\n  connector"] {
+            assert!(
+                !short_help.contains(hidden),
+                "public short help unexpectedly showed {hidden:?}"
+            );
+            assert!(
+                !long_help.contains(hidden),
+                "public long help unexpectedly showed {hidden:?}"
+            );
+        }
     }
 }
